@@ -1,169 +1,89 @@
-# Plan de Implementación: Bot de Arbitraje MEV en Solana
+# tasklist.md — Plan de Implementación v2.0
 
-Este plan desglosa la construcción del bot en **10 módulos secuenciales**, priorizando la entrega de valor temprana y la validación continua. Cada módulo contiene tareas atómicas (máximo 2 archivos) con criterios de aceptación técnicos.
+> **Versión 2.0** (diciembre 2026). Sustituye el plan de módulos de la v1 (Módulos 0–4 completados; su evidencia queda en el historial git y en `memory.md`). Reglas de ejecución: `AGENT.md`. Requisitos: `spec.md`. Diseño: `ARCHITECTURE.md`.
+> Formato: `[ ]` pendiente · `[~]` en curso · `[x]` hecha (con evidencia obligatoria). Una tarea = máximo 2–3 archivos. Commits: `v2(F<n>): <id> <resumen>`.
 
----
+## Estado de partida (herencia v1)
 
-## Módulo 0: Configuración de Entorno y Base del Proyecto
-*(Duración estimada: 1 día)*
-
-**Objetivo:** Establecer la base de código, dependencias y herramientas de desarrollo para ambos lenguajes (TypeScript y Rust).
-
-| ID  | Tarea                                                                                                                         | Archivos Involucrados                         | Criterio de Aceptación                                  |
-| --- | ----------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------- | ------------------------------------------------------- |
-| 0.1 | Inicializar proyecto Node.js/TypeScript y configurar `tsconfig.json` con `"strict": true`.                                    | `package.json`, `tsconfig.json`               | `npm run build` compila sin errores.                    |
-| 0.2 | Instalar dependencias base: `@solana/web3.js`, `@coral-xyz/anchor`, `jito-ts`, `@jup-ag/api`, `decimal.js`, `dotenv`, `pino`. | `package.json`                                | Todas las dependencias listadas en `package.json`.      |
-| 0.3 | Crear estructura de directorios: `src/core/`, `src/contracts/`, `src/utils/`, `tests/`.                                       | Estructura de carpetas                        | Los directorios existen y están vacíos.                 |
-| 0.4 | Configurar entorno de desarrollo con Anchor (Rust) y solana CLI.                                                              | `Anchor.toml`, `Cargo.toml`                   | `anchor build` genera el programa sin errores.          |
-| 0.5 | Crear archivo `.env.example` con variables: `RPC_ENDPOINT`, `PRIVATE_KEY`, `JITO_RELAY_URL`, `JUPITER_API_KEY`.               | `.env.example`                                | El archivo contiene todas las variables necesarias.     |
-| 0.6 | Configurar linters y formateadores: ESLint + Prettier para TS, `rustfmt` para Rust.                                           | `.eslintrc.js`, `.prettierrc`, `rustfmt.toml` | `npm run lint` y `cargo fmt --check` pasan sin errores. |
+| Módulo v1 | Estado | Acción v2 |
+| --- | --- | --- |
+| 0 Entorno, 1 Monitor, 2 Estrategia, 3 Anchor, 4 Ejecución | ✅ implementado | Integrar/corregir (no reescribir) |
+| index.ts (main) | ❌ stub | F1 |
+| Persistencia | ❌ inexistente | F2 |
+| API escritura + auth | ❌ inexistente | F2/F3 |
+| Dashboard histórico | ⚠️ memoria volátil | F2 |
+| Trading manual | ❌ inexistente | F3 |
+| Seguridad (clave commiteada) | 🔴 crítica | **F0 bloqueante** |
 
 ---
 
-## Módulo 1: Monitor de Mempool y Precios (Off-chain)
-*(Duración estimada: 2 días)*
+## Fase F0 — Seguridad y limpieza (bloqueante, ~1 día)
 
-**Objetivo:** Implementar el módulo que consulta precios en tiempo real desde Jupiter y detecta oportunidades de arbitraje.
+| ID | Tarea | Archivos | Criterio de aceptación |
+| --- | --- | --- | --- |
+| T0.1 | Crear `.gitignore` (node_modules, dist, .env, data/, logs, *.keypair.json) y quitar del índice los archivos ya versionados que ignore | `.gitignore` | `git status` limpio con node_modules/.env presentes |
+| T0.2 | Eliminar `scripts/phantom-keypair.json` del árbol y documentar rotación (los fondos de esa clave se consideran perdidos) | `scripts/`, `docs/SECURITY.md` | Archivo fuera del working tree; nota de rotación escrita |
+| T0.3 | `secrets.ts`: cargar clave SOLO desde env (`BOT_PRIVATE_KEY` base58); error claro si falta (sin fallback a archivo) | `src/utils/secrets.ts` | Test: sin env → throw con mensaje útil; con env → keypair válido |
+| T0.4 | `.env.example` completo (BOT_PRIVATE_KEY, API_TOKEN, RPC_*, JITO_*, TELEGRAM_*) y validar carga al boot | `.env.example`, `src/config.ts` | Boot sin .env falla rápido con lista de vars faltantes |
+| T0.5 | Instalar dependencias y dejar `npm run build && npm test` ejecutables; tests v1 que fallen se corrigen o marcan `@net` | `package.json`, `tests/` | Suite verde offline |
+| T0.6 | Limpiar raíz (archivos basura/duplicados) y poblar README mínimo (qué es, cómo arrancar, punteros a docs) | `README.md` | README ≥ 40 líneas verídico; raíz ordenada |
 
-| ID  | Tarea                                                                                                                   | Archivos Involucrados                | Criterio de Aceptación                                                     |
-| --- | ----------------------------------------------------------------------------------------------------------------------- | ------------------------------------ | -------------------------------------------------------------------------- |
-| 1.1 | Crear `PriceFetcher` que obtenga precios de Jupiter (REST) cada 200ms para pares SOL/USDC y SOL/USDT.                   | `src/core/monitor/priceFetcher.ts`   | Devuelve objetos con `{price, timestamp, dex}` en < 150ms.                 |
-| 1.2 | Implementar caché en memoria con TTL de 200ms para evitar llamadas redundantes.                                         | `src/core/monitor/priceCache.ts`     | La misma llamada en < 200ms retorna desde caché.                           |
-| 1.3 | Crear `MempoolWatcher` que se suscriba a transacciones pendientes via WebSocket (Helius) y filtre por programas de DEX. | `src/core/monitor/mempoolWatcher.ts` | Recibe eventos de transacciones en tiempo real y las filtra correctamente. |
-| 1.4 | Integrar gestión de RPCs con fallback automático (Helius -> Triton -> QuickNode).                                       | `src/core/network/rpcManager.ts`     | Si el RPC primario falla, cambia al secundario en < 100ms.                 |
-| 1.5 | Escribir pruebas unitarias para el `PriceFetcher` con mocks de Jupiter API.                                             | `tests/priceFetcher.test.ts`         | Cobertura de pruebas > 80% en el módulo.                                   |
+## Fase F1 — Motor integrado end-to-end (~2 días)
 
----
+| ID | Tarea | Archivos | Criterio de aceptación |
+| --- | --- | --- | --- |
+| T1.1 | Bootstrap real: config→red→monitor→orquestador→API; graceful shutdown (SIGINT) | `src/index.ts` | `npm start` sube todo; 1 h en devnet sin caídas del loop |
+| T1.2 | Conectar PriceFetcher→ArbitrageCalculator→StrategyOrchestrator (ciclo completo con log por etapa) | `src/index.ts`, `src/strategy/strategyOrchestrator.ts` | Señales detectadas visibles en log con latencias |
+| T1.3 | Kill-switch: estado compartido + `POST /api/kill` (auth) + aborta reintentos de RetryHandler | `src/execution/retryHandler.ts`, `src/api/*` | Prueba curl: kill durante reintentos detiene en <2 s |
+| T1.4 | Resolver TODO mempoolWatcher (filtro programas DEX Raydium/Orca/Meteora) o flag `MEMPOOL_ENABLED=false` por defecto | `src/monitor/mempoolWatcher.ts` | Filtrado probado con fixtures o watcher desactivado explícitamente |
+| T1.5 | WS feed básico: señales y resultados de ejecución al dashboard | `src/api/ws.ts` | Cliente de prueba recibe eventos en vivo |
 
-## Módulo 2: Motor de Cálculo de Beneficios (Off-chain)
-*(Duración estimada: 2 días)*
+## Fase F2 — Persistencia, métricas y paper (~3 días)
 
-**Objetivo:** Calcular rutas de arbitraje y beneficio neto, incluyendo fees y slippage.
+| ID | Tarea | Archivos | Criterio de aceptación |
+| --- | --- | --- | --- |
+| T2.1 | Esqueleto db/: better-sqlite3 + runner de migraciones (`PRAGMA user_version`) | `src/db/index.ts`, `src/db/migrate.ts` | Migraciones idempotentes sobre DB nueva y existente |
+| T2.2 | Tablas trades/opportunities/settings/signals/price_snapshots según ARCHITECTURE.md | `src/db/migrations/001_init.sql` | Schema coincide con doc; índices creados |
+| T2.3 | Repositorios tipados (TradeRepo, OpportunityRepo, SettingsRepo) + tests sobre `:memory:` | `src/db/repos/*.ts`, `tests/db.test.ts` | Cobertura >80% del módulo db |
+| T2.4 | Cablear orquestador→repos: toda señal y decisión (incluso no-ejecutar) persiste | `src/strategy/strategyOrchestrator.ts` | Tras 10 min devnet: filas en opportunities coherentes con log |
+| T2.5 | Paper mode: balance virtual en settings, fills simulados con slippage conservador, registro `status=simulated`; default del sistema | `src/strategy/paperEngine.ts` | Reinicio conserva balance/historial; imposible enviar a relay en paper |
+| T2.6 | Endpoints de lectura: `/api/trades`, `/api/stats/daily`, `/api/stats/winrate`, `/api/pnl`, `/api/health` | `src/api/stats.ts` | Respuestas <100 ms con datos reales de SQLite |
+| T2.7 | Dashboard consume API persistente: P&L acumulado, win-rate, tabla de trades filtrable (elimina estado en memoria del navegador como fuente de verdad) | `dashboard/src/*` | Refrescar F5 no pierde historial; números coinciden con `sqlite3 data/bot.db` |
 
-| ID  | Tarea                                                                                                                   | Archivos Involucrados                       | Criterio de Aceptación                                                         |
-| --- | ----------------------------------------------------------------------------------------------------------------------- | ------------------------------------------- | ------------------------------------------------------------------------------ |
-| 2.1 | Crear `ArbitrageCalculator` que evalúe rutas de 2 y 3 pasos usando `Jupiter` SDK.                                       | `src/core/strategy/arbitrageCalculator.ts`  | Retorna rutas con beneficio estimado y las instrucciones necesarias.           |
-| 2.2 | Implementar cálculo de beneficio neto restando: fees de Jupiter, Jito tip y slippage (configurable).                    | `src/core/strategy/profitEstimator.ts`      | El cálculo es preciso usando `Decimal.js` (sin errores de precisión).          |
-| 2.3 | Definir umbrales de seguridad: beneficio mínimo (ej. 0.1 USDC) y slippage máximo (0.5%).                                | `src/config/strategyConfig.ts`              | Los valores se leen desde variables de entorno o archivo de configuración.     |
-| 2.4 | Crear `StrategyOrchestrator` que ejecute el ciclo de detección cada 200ms y active la ejecución si se cumple el umbral. | `src/core/strategy/strategyOrchestrator.ts` | El ciclo se ejecuta continuamente y solo dispara cuando el beneficio > umbral. |
-| 2.5 | Escribir pruebas unitarias para el cálculo de beneficio con datos de ejemplo.                                           | `tests/profitEstimator.test.ts`             | Validación de casos: beneficio positivo, negativo y con slippage extremo.      |
+## Fase F3 — Trading manual y gating a live (~3 días)
 
----
+| ID | Tarea | Archivos | Criterio de aceptación |
+| --- | --- | --- | --- |
+| T3.1 | Cola de señales: estados pending/approved/rejected/expired + expiración 15 s + WS | `src/strategy/signalQueue.ts` | Señal no aprobada expira y queda registrada |
+| T3.2 | Panel "Señales" en dashboard: preview (precio impactado, fees, pnl est.) + botones aprobar/rechazar con token | `dashboard/src/SignalsPanel.tsx` | Aprobación end-to-end en devnet visible en tabla trades |
+| T3.3 | `POST /api/trade/manual`: quote Jupiter → preview obligatorio → segundo paso confirma → ejecución vía orquestador | `src/api/trade.ts` | Flujo 2-pasos probado; sin confirmación no hay firma |
+| T3.4 | Guardrails: pérdida diaria máx, tamaño máx/trade, tip máx; auto-stop a paper + alerta | `src/strategy/guardrails.ts` | Test: pnl diario < límite ⇒ modo cambia solo |
+| T3.5 | Gating live: `PUT /api/mode` rechaza 'live' si paper_trades<N o kill armado; registra y alerta cambio | `src/api/mode.ts` | Intento prematuro devuelve 409 con motivo |
+| T3.6 | Órdenes límite simples + alertas de precio objetivo (evaluadas por monitor, ejecutan con slippage máx) | `src/strategy/limitOrders.ts` | Orden límite toca precio en devnet → trade registrado `manual=1` |
 
-## Módulo 3: Contrato Anchor (On-chain)
-*(Duración estimada: 2 días)*
+## Fase F4 — Documentación y educación (~1 día)
 
-**Objetivo:** Desarrollar el smart contract en Rust que ejecuta swaps atómicos con validación de beneficio.
+| ID | Tarea | Archivos | Criterio de aceptación |
+| --- | --- | --- | --- |
+| T4.1 | `docs/API.md`: todos los endpoints con curl de ejemplo y auth | `docs/API.md` | Copiar/pegar funciona contra bot local |
+| T4.2 | Ampliar glosario/dashboard: hit-rate, p95, fill simulado, cómo leer P&L, cuándo NO pasar a live | `MANUAL_EXPLOTACION.md`, sección glosario | Cada métrica nueva tiene definición + ejemplo numérico |
+| T4.3 | Guía de operación segura: checklist paper→devnet→live, manejo de kill-switch, qué hacer tras alerta | `docs/RUNBOOK.md` | Un tercero podría operar el bot siguiéndola |
 
-| ID  | Tarea                                                                                                          | Archivos Involucrados                               | Criterio de Aceptación                                       |
-| --- | -------------------------------------------------------------------------------------------------------------- | --------------------------------------------------- | ------------------------------------------------------------ |
-| 3.1 | Definir estructura de cuentas y datos del contrato Anchor.                                                     | `contracts/anchor/programs/mev_executor/src/lib.rs` | El programa compila con `anchor build`.                      |
-| 3.2 | Implementar función `execute_arbitrage` que recibe instrucciones de swap (compra y venta).                     | `contracts/anchor/programs/mev_executor/src/lib.rs` | La función ejecuta los swaps vía CPI a Raydium/Orca/Meteora. |
-| 3.3 | Agregar validación de saldos: verificar que `saldo_final > saldo_inicial + gas_estimado`.                      | `contracts/anchor/programs/mev_executor/src/lib.rs` | La transacción revierte si la validación falla.              |
-| 3.4 | Implementar manejo de errores personalizados (ej. `ArbitrageNotProfitable`) para revertir con mensajes claros. | `contracts/anchor/programs/mev_executor/src/lib.rs` | Los errores se capturan y registran en off-chain.            |
-| 3.5 | Escribir pruebas de integración con Anchor (simulando swaps en devnet).                                        | `contracts/anchor/tests/mev_executor.ts`            | Todas las pruebas pasan en devnet con cuentas mock.          |
+## Fase F5 — Hardening pre-live (~2 días)
 
----
-
-## Módulo 4: Orquestador y Ejecución con Jito (Off-chain)
-*(Duración estimada: 2 días)*
-
-**Objetivo:** Construir y enviar Jito Bundles para ejecutar el arbitraje atómicamente.
-
-| ID  | Tarea                                                                                                              | Archivos Involucrados                | Criterio de Aceptación                                                               |
-| --- | ------------------------------------------------------------------------------------------------------------------ | ------------------------------------ | ------------------------------------------------------------------------------------ |
-| ✅ 4.1 | Crear `BundleBuilder` que construya instrucciones firmadas para el contrato Anchor.                                | `src/core/executor/bundleBuilder.ts` | Genera un bundle con las instrucciones de compra y venta correctamente secuenciadas. |
-| ✅ 4.2 | Integrar `Jito` SDK para enviar bundles al relay y manejar confirmaciones.                                         | `src/core/executor/jitoExecutor.ts`  | Envía bundles y recibe confirmación en < 3 bloques.                                  |
-| ✅ 4.3 | Implementar lógica de reintentos: si el bundle no se confirma en 3 bloques, reenviar con mayor `computeUnitPrice`. | `src/core/executor/retryHandler.ts`  | Reintenta hasta 5 veces con backoff exponencial.                                     |
-| ✅ 4.4 | Gestionar claves privadas: cargar desde `.env` y firmar sin exponer en logs.                                       | `src/utils/secrets.ts`               | Las claves nunca aparecen en logs o mensajes de error.                               |
-| ✅ 4.5 | Escribir pruebas de integración con un RPC de devnet y Jito simulado.                                              | `tests/integration/*.ts`             | Simula el envío y confirmación de un bundle exitoso.                                 |
-
----
-
-## Módulo 5: Sistema de Logs, Alertas y Monitoreo
-*(Duración estimada: 1 día)*
-
-**Objetivo:** Implementar logging estructurado y alertas en tiempo real para supervisión.
-
-| ID  | Tarea                                                                                                                 | Archivos Involucrados                                | Criterio de Aceptación                                           |
-| --- | --------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------- | ---------------------------------------------------------------- |
-| 5.1 | Configurar logger con `pino` y salida a archivo rotativo (JSON).                                                      | `src/utils/logger.ts`                                | Los logs se escriben en formato JSON con timestamp y nivel.      |
-| 5.2 | Enviar logs a Elasticsearch (o archivo local) con el contexto de cada transacción.                                    | `src/utils/logger.ts`                                | Los logs incluyen `transactionId`, `profit`, `error` si falla.   |
-| 5.3 | Crear sistema de alertas: notificar a Telegram/Slack cuando: oportunidad perdida, transacción fallida, error crítico. | `src/utils/alertManager.ts`                          | Se recibe notificación en el canal configurado.                  |
-| 5.4 | Escribir pruebas unitarias para el logger y el sistema de alertas (mocks).                                            | `tests/logger.test.ts`, `tests/alertManager.test.ts` | Las pruebas validan la estructura del log y el envío de alertas. |
+| ID | Tarea | Archivos | Criterio de aceptación |
+| --- | --- | --- | --- |
+| T5.1 | Replay de paper: recalcular decisiones históricas ante distintos umbrales (backtesting simple) | `src/backtest/replay.ts` | Reporte comparativo de umbral vs hit-rate |
+| T5.2 | Tests de integración devnet (`@net`): bundle completo vía contrato Anchor | `tests/integration/*` | Bundle confirmado en devnet al menos 5/5 |
+| T5.3 | Revisión de seguridad final: scan de secretos, rate-limit, bind localhost, máscara de logs | varios | Checklist de spec.md §Seguridad 100% |
+| T5.4 | Runbook de recuperación: crash con trade in-flight, RPC caído, DB corrupta (backup `data/bot.db`) | `docs/RUNBOOK.md` | Simulación de cada escenario documentada con resultado |
 
 ---
 
-## Módulo 6: Dashboard Web (Frontend)
-*(Duración estimada: 2 días)*
+## Criterios globles de salida de la v2
 
-**Objetivo:** Desarrollar una interfaz web para visualizar oportunidades y estado del bot.
+1. Los 7 criterios de aceptación de `spec.md` cumplidos con evidencia enlazada a cada tarea.
+2. 24 h de paper en mainnet-beta sin intervenciones, con reporte automático de métricas.
+3. Decisión informada usuario→live documentada (nunca automática).
 
-| ID  | Tarea                                                                                                | Archivos Involucrados                    | Criterio de Aceptación                                                 |
-| --- | ---------------------------------------------------------------------------------------------------- | ---------------------------------------- | ---------------------------------------------------------------------- |
-| 6.1 | Crear servidor HTTP con Express que sirva el frontend (React) y una API REST para el estado del bot. | `src/api/server.ts`, `src/api/routes.ts` | El servidor responde con el estado del bot en `GET /status`.           |
-| 6.2 | Construir frontend en React con componentes: tablero de oportunidades, historial, configuración.     | `public/index.html`, `src/web/app.tsx`   | La interfaz muestra datos en tiempo real (usando WebSocket o polling). |
-| 6.3 | Integrar gráficos (Chart.js) para visualizar ganancias diarias y oportunidades detectadas.           | `src/web/components/Charts.tsx`          | Los gráficos se actualizan con datos históricos.                       |
-| 6.4 | Conectar el frontend con la API del backend para mostrar oportunidades en tiempo real.               | `src/web/api/client.ts`                  | El tablero se actualiza automáticamente al detectar una oportunidad.   |
-
----
-
-## Módulo 7: Integración y Pruebas End-to-End
-*(Duración estimada: 2 días)*
-
-**Objetivo:** Validar el flujo completo desde la detección hasta la ejecución en un entorno controlado (devnet/testnet).
-
-| ID  | Tarea                                                                            | Archivos Involucrados          | Criterio de Aceptación                                        |
-| --- | -------------------------------------------------------------------------------- | ------------------------------ | ------------------------------------------------------------- |
-| 7.1 | Desplegar el contrato Anchor en devnet y obtener el `programId`.                 | `contracts/anchor/Anchor.toml` | El programa está desplegado y se puede interactuar con él.    |
-| 7.2 | Ejecutar una prueba end-to-end simulando una oportunidad de arbitraje en devnet. | `tests/e2e/arbitrage.e2e.ts`   | La transacción se confirma y el beneficio es positivo.        |
-| 7.3 | Probar el sistema de reintentos y fallbacks con RPCs caídos (simulados).         | `tests/e2e/fallback.e2e.ts`    | El bot cambia de RPC y reintenta sin perder la oportunidad.   |
-| 7.4 | Validar que los logs y alertas se generan correctamente durante la ejecución.    | `tests/e2e/logging.e2e.ts`     | Se registran eventos de éxito/fallo con el contexto adecuado. |
-
----
-
-## Módulo 8: Optimización y Ajustes de Latencia
-*(Duración estimada: 1 día)*
-
-**Objetivo:** Reducir la latencia del sistema al máximo para competir en MEV.
-
-| ID  | Tarea                                                                               | Archivos Involucrados                                              | Criterio de Aceptación                                               |
-| --- | ----------------------------------------------------------------------------------- | ------------------------------------------------------------------ | -------------------------------------------------------------------- |
-| 8.1 | Medir y optimizar el tiempo de respuesta de `PriceFetcher` y `ArbitrageCalculator`. | `src/core/monitor/`, `src/core/strategy/`                          | Latencia promedio < 150ms en entorno de producción simulado.         |
-| 8.2 | Configurar `computeUnitPrice` dinámico en Jito según la congestión de la red.       | `src/core/executor/jitoExecutor.ts`                                | El precio se ajusta automáticamente para mejorar la inclusión.       |
-| 8.3 | Revisar y reducir el número de llamadas a RPCs innecesarias (caching eficiente).    | `src/core/network/rpcManager.ts`, `src/core/monitor/priceCache.ts` | Se reduce en un 30% el número de llamadas a RPCs.                    |
-| 8.4 | Realizar pruebas de carga para verificar el comportamiento bajo alta demanda.       | `tests/performance/loadTest.ts`                                    | El bot maneja al menos 50 oportunidades por segundo sin degradación. |
-
----
-
-## Módulo 9: Documentación, Seguridad y Despliegue
-*(Duración estimada: 1 día)*
-
-**Objetivo:** Preparar el proyecto para producción con documentación y medidas de seguridad.
-
-| ID  | Tarea                                                                                         | Archivos Involucrados                         | Criterio de Aceptación                                                             |
-| --- | --------------------------------------------------------------------------------------------- | --------------------------------------------- | ---------------------------------------------------------------------------------- |
-| 9.1 | Escribir `README.md` con instrucciones de instalación, configuración y ejecución.             | `README.md`                                   | Un desarrollador puede configurar el proyecto siguiendo el README en < 10 minutos. |
-| 9.2 | Crear `CHANGELOG.md` y actualizar `AGENT.md` y `ARCHITECTURE.md` con cambios finales.         | `CHANGELOG.md`, `AGENT.md`, `ARCHITECTURE.md` | Los documentos reflejan el estado actual del proyecto.                             |
-| 9.3 | Configurar CI/CD con GitHub Actions para ejecutar pruebas y desplegar automáticamente en EC2. | `.github/workflows/ci.yml`                    | El pipeline corre pruebas y despliega en éxito.                                    |
-| 9.4 | Revisar medidas de seguridad: rotación de claves, permisos de IAM, y encriptación de logs.    | `src/utils/secrets.ts`, `.env.example`        | Todas las claves están en variables de entorno; logs sin datos sensibles.          |
-| 9.5 | Realizar un despliegue en mainnet con fondos de prueba (mínimos) y monitorear 24h.            | Infraestructura AWS (EC2)                     | El bot opera en mainnet con ganancias positivas (o sin pérdidas) durante 24h.      |
-
----
-
-## ✅ Criterios de Aceptación Generales
-
-- **Cobertura de pruebas:** > 80% en módulos críticos (`monitor`, `strategy`, `executor`).
-- **Rendimiento:** Latencia de detección < 200ms; ejecución en < 3 bloques.
-- **Seguridad:** Ninguna clave privada expuesta en logs o código.
-- **Disponibilidad:** El bot se recupera automáticamente de fallos de RPC y Jito.
-- **Documentación:** Todos los archivos de especificación (`AGENT.md`, `spec.md`, `ARCHITECTURE.md`) están actualizados y consistentes.
-
----
-
-## 📌 Notas para el Equipo
-
-- Cada tarea debe ser revisada mediante **Pull Request** y aprobada por al menos otro miembro del equipo.
-- Las pruebas de integración y end-to-end deben ejecutarse en un entorno **aislado** (devnet) antes de tocar mainnet.
-- Se recomienda usar **mocks** para servicios externos (Jupiter, Jito) en las pruebas unitarias.
-- El módulo de ejecución (Jito) debe ser probado con **cuentas de prueba** que tengan fondos limitados para evitar pérdidas accidentales.
+> **Nota para agentes:** no marcar `[x]` sin pegar la evidencia (salida de test, curl, captura). No saltarse fases: F0 es prerequisito duro de todo lo demás.

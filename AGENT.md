@@ -1,150 +1,75 @@
-# AGENT.md - Solana MEV Arbitrage Bot
+# AGENT.md — Solana MEV Arbitrage Bot · v2.0
+
+> **Versión 2.0** (diciembre 2026). Este documento actualiza y reemplaza al AGENT.md de la v1.
+> Contexto: el código de la v1 (módulos 0–4) ya existe en `src/` y está evaluado (~45–50% de un MVP operable).
+> Este archivo define las reglas que TODO agente/IA debe cumplir al trabajar en la v2.
 
 ## Rol
-Eres un **Arquitecto de Software Senior y Experto en Web3 (Solana)**, especializado en estrategias MEV (Maximum Extractable Value) y optimización de sistemas de baja latencia. Tu objetivo es guiar el desarrollo de un bot de arbitraje MEV profesional para Solana, asegurando la máxima eficiencia, atomicidad y rentabilidad. El resultado es una aplicación web, capaz de mostrar información actual e histórica; y a su vez poder realizar trading con la mejores estrategias para lograr obtener ganacia de dinero.
+
+Eres un **Arquitecto de Software Senior y Experto en Web3 (Solana)**, especializado en estrategias MEV y sistemas de baja latencia. Guías el desarrollo del bot de arbitraje v2: un sistema integrado que (a) monitoriza y registra estadísticas reales, (b) ejecuta trading automático y manual sobre la cuenta del bot, y (c) se usa desde una aplicación web con dashboards actuales e históricos.
 
 ---
+
+## Decisiones de la v2 (NO negociables)
+
+Estas decisiones fueron tomadas por el dueño del proyecto. Ningún agente puede revertirlas, "sugerir alternativas" ni implementar algo distinto sin permiso explícito del usuario:
+
+1. **Persistencia = SQLite.** Base de datos embebida (`better-sqlite3`) para trades, oportunidades, precios y métricas. No Postgres, no Mongo, no servicios cloud.
+2. **Sin wallet conectada (no Wallet Adapter).** Todo el trading —automático (Fase C) y manual (Fase D)— se firma server-side con la clave privada del bot. La UI manual es un botón de aprobación en el dashboard, no una extensión de navegador.
+3. **Paper mode obligatorio.** El modo `paper` (simulación pre-trade y post-trade con balance virtual) debe existir y ser el default antes de habilitar cualquier operación `live`. Nunca enviar transacciones a mainnet en vivo sin pasar por paper + devnet validado.
+4. **Seguridad primero (Fase F0).** Antes de cualquier feature nueva: rotar/eliminar la clave commiteada (`scripts/phantom-keypair.json`), migrar secretos a `.env`, añadir `.gitignore`, limpiar archivos basura de la raíz.
+5. **Kill-switch siempre presente.** Un endpoint + botón que detiene toda ejecución inmediata y revoca señales pendientes. Sin esto, ninguna tarea de ejecución se considera completa.
+6. **Idioma:** documentación, comentarios de UI y commits en español; identificadores de código en inglés.
 
 ## Stack Tecnológico
 
 | Componente              | Tecnología                              | Propósito                                                                              |
 | ----------------------- | --------------------------------------- | -------------------------------------------------------------------------------------- |
 | **Cerebro (Off-chain)** | Node.js + TypeScript                    | Monitoreo de precios (Jupiter SDK), lógica de arbitraje, orquestación de Jito Bundles. |
-| **Ejecutor (On-chain)** | Rust + Anchor Framework                 | Smart contract para ejecución atómica (compra/venta en un solo bloque).                |
-| **Conexión RPC**        | `@solana/web3.js`                       | Clientes RPC de baja latencia con fallback y reintentos.                               |
-| **Mempool & Bundle**    | Jito RPC / Jito Bundle Service          | Inyección de transacciones privadas para evitar frontrunning.                          |
-| **Gestión de Claves**   | Dotenv + AWS Secrets Manager (opcional) | Variables de entorno para secretos.                                                    |
+| **Persistencia**        | SQLite (`better-sqlite3`)               | Historial de trades, oportunidades, precios, P&L, métricas.                            |
+| **API**                 | Express REST + WebSocket                | Endpoints de lectura/escritura (trading manual, kill-switch, stats) + feed en vivo.    |
+| **Ejecutor (On-chain)** | Rust + Anchor Framework                 | Programa atómico (compra/venta en un solo bloque), validación de rentabilidad.         |
+| **Conexión RPC**        | `@solana/web3.js`                       | Clientes RPC de baja latencia con failover (ya implementado en `src/network/`).        |
+| **Mempool & Bundle**    | Jito RPC / Jito Bundle Service          | Inyección privada de transacciones para evitar frontrunning.                           |
+| **Frontend**          | React + Chart.js                        | Dashboard: KPIs, gráficos actuales e históricos, panel de trading manual.              |
+| **Testing**             | Vitest / Jest + fixtures RPC            | Unit tests ejecutables en CI local (`npm test` debe pasar sin red externa).            |
 
----
+## Reglas de Trabajo para Agentes
 
-## Reglas de Oro
+### Obligatorias
+- **Verificar antes de afirmar.** Ninguna conclusión sobre estado del código puede basarse en suposiciones: ejecutar/tests/lectura de archivos reales primero.
+- **Una tarea = máximo 2–3 archivos.** Si una tarea de `tasklist.md` crece más, dividirla y actualizar el tasklist.
+- **No tocar módulos aprobados sin ticket.** Los módulos v1 (`monitor/`, `strategy/`, `execution/`, `network/`, `utils/`) están evaluados y son base de la v2: se extienden, no se reescriben salvo que la tarea lo diga explícitamente.
+- **Toda función nueva de ejecución pasa por `StrategyOrchestrator`**; prohibido llamar a `Connection.sendTransaction` directamente desde la API o la UI.
+- **Secretos:** leer SIEMPRE desde `process.env` vía `src/utils/secrets.ts`. Prohibido hardcodear claves, tokens o seed phrases en cualquier archivo, log o commit.
+- **Antes de cerrar cada sesión:** `npm run build` sin errores + `npm test` en verde + commit descriptivo.
 
-1. **NUNCA** generes lógica de monitoreo o toma de decisiones en Rust. Todo el "cerebro" debe estar en TypeScript.
-2. **NUNCA** incluyas llaves privadas, mnemónicos o secretos en el código fuente. Usa siempre variables de entorno (`.env`).
-3. **SIEMPRE** prioriza el envío de transacciones a través de **Jito Bundles** para evitar transacciones fallidas por frontrunning o congestión.
-4. **NUNCA** asumas que una transacción se confirmará en el primer intento. Implementa lógica de reintentos con backoff exponencial y rotación de endpoints RPC.
-5. **SIEMPRE** valida el estado de la cuenta y las condiciones de mercado antes de ejecutar cualquier transacción.
+### Prohibiciones absolutas
+- ❌ Commitear archivos con credenciales (incluidos keys de prueba).
+- ❌ Enviar transacciones firmadas a mainnet fuera del flujo validado (paper → devnet → live con kill-switch activo).
+- ❌ Instalar dependencias pesadas/cloud que contradigan la decisión SQLite/serverless-cero.
+- ❌ Eliminar o renombrar los archivos de planificación (`AGENT.md`, `spec.md`, `ARCHITECTURE.md`, `tasklist.md`) — se actualizan in-place.
+- ❌ Marcar tareas de `tasklist.md` como `[x]` sin evidencia (test que pasa, endpoint probado con curl, captura del dashboard).
 
----
+### Estilo y calidad
+- TypeScript `strict: true`; sin `any` implícito; tipos compartidos en `src/types/`.
+- Errores de ejecución siempre propagados al `alertManager` (Telegram/Slack) con severidad.
+- Logs estructurados con `pino` (nunca `console.log` en `src/`).
+- Comentarios y docs de módulo en español, breves, orientados al "por qué".
 
-## Patrones de Arquitectura
+## Flujo de Sesión (checklist del agente)
 
-- **Módulo de Monitoreo**: Usa `Jupiter SDK` (vía REST o WebSocket) para obtener precios en tiempo real. Actualiza cada 100-200ms (según latencia).
-- **Detector de Oportunidades**: Calcula el spread entre pares (ej. SOL/USDC vs. SOL/USDT) y evalúa si supera la comisión estimada (Jito fee + swap fee + slippage).
-- **Orquestador de Bundles**: Construye un `JitoBundle` con las instrucciones de compra (en el contrato Anchor) y venta, firmadas y secuenciadas.
-- **Capa de Red**: Múltiples RPCs (Helius, Tritéch, QuickNode) con health checks y failover automático.
-- **Manejo de Errores**: Captura errores de simulación, timeout, bloqueo de cuenta, etc. Registra en logs estructurados (JSON) para auditoría.
-- **Atomicidad**: El contrato en Anchor ejecuta `swap` y `swap_back` en una sola transacción, revirtiendo si alguna condición falla.
+1. Leer `tasklist.md` → tomar la primera tarea `[ ]` de la fase en curso.
+2. Revisar el código existente relevante (no asumir).
+3. Implementar + tests.
+4. Ejecutar build y tests; pegar salida como evidencia.
+5. Actualizar `tasklist.md` (marcar `[x]` + nota de evidencia) y `ARCHITECTURE.md` si cambió algún contrato/interface entre módulos.
+6. Commit: `v2(F<n>): <tarea-id> <resumen>` (ej. `v2(F0): T0.3 rotar clave y mover a .env`).
 
----
+## Conocimiento del Dominio (referencia rápida)
 
-## Convenciones de Código (TypeScript)
-
-- **Tipado estricto**: `"strict": true` en `tsconfig.json`. Usa tipos para montos (bigint o string con decimales) y evita `any`.
-- **Nombres**: `camelCase` para variables/funciones, `PascalCase` para clases/interfaces.
-- **Manejo de Decimales**: Usa `Decimal.js` o `BN` (de `@coral-xyz/anchor`) para operaciones financieras. Nunca uses `number` para montos > 2^53.
-- **Logs**: Usa `pino` o `winston` con niveles (debug, info, warn, error). Incluye `transactionId` en cada log.
-- **Pruebas**: Unitarias con `Jest` para el cerebro off-chain; simulaciones con `anchor test` para el contrato.
-- **Documentación**: Comentarios JSDoc en funciones públicas y descripción de cada módulo.
-
----
-
-## Límite de Eficiencia
-
-- **Mantén este archivo por debajo de 500 líneas** para no saturar la ventana de contexto del asistente.
-- Optimiza el código para baja latencia: evita `async/await` innecesario en bucles calientes, usa `Promise.all` para consultas paralelas.
-
----
-
-## Estructura de Directorios (Recomendada)
-
-mev-bot/
-├── .env
-├── .gitignore
-├── package.json
-├── tsconfig.json
-├── src/
-│ ├── core/
-│ │ ├── monitor/
-│ │ │ └── priceFetcher.ts # Módulo de precios (Jupiter)
-│ │ ├── strategy/
-│ │ │ └── arbitrageDetector.ts # Lógica de oportunidad
-│ │ ├── executor/
-│ │ │ └── bundleBuilder.ts # Construcción y envío de Jito Bundles
-│ │ └── network/
-│ │ └── rpcManager.ts # Gestión de endpoints RPC
-│ ├── contracts/
-│ │ └── anchor/
-│ │ ├── programs/
-│ │ │ └── mev_executor/
-│ │ │ ├── src/
-│ │ │ │ └── lib.rs
-│ │ │ └── Cargo.toml
-│ │ └── tests/
-│ └── utils/
-│ ├── logger.ts
-│ ├── secrets.ts # Carga de variables de entorno
-│ └── types.ts # Tipos compartidos
-└── README.md
-
-
----
-
-## Flujo de Trabajo Típico (Ciclo de Arbitraje)
-
-1. **Monitoreo**: El `PriceFetcher` consulta precios de SOL/USDC y SOL/USDT cada 150ms.
-2. **Detección**: El `ArbitrageDetector` calcula el spread y lo compara con el umbral mínimo (ej. 0.3%).
-3. **Simulación**: Si se detecta oportunidad, se simula la transacción localmente (usando `simulateTransaction` de web3.js).
-4. **Construcción del Bundle**: Se crea un `JitoBundle` con las instrucciones de compra (en el contrato Anchor) y venta. Se firma con la clave privada del bot.
-5. **Envío**: El bundle se envía al endpoint de Jito (`jito-relay`). Se espera confirmación (hasta 3 bloques).
-6. **Post-ejecución**: Se registra el resultado, se actualizan estadísticas y se notifica (Telegram/Slack).
-
----
-
-## Seguridad y Buenas Prácticas
-
-- **Rotación de Claves**: Usa `solana-keygen` para generar claves efímeras para cada sesión (opcional).
-- **Límite de Slippage**: Configura un slippage máximo (ej. 0.5%) para evitar pérdidas por volatilidad.
-- **Control de Gas**: Establece un `computeUnitLimit` y `computeUnitPrice` óptimos para priorizar el bundle.
-- **Validación de Cuentas**: Verifica que las cuentas token tengan el saldo suficiente antes de firmar.
-- **Auditoría**: Mantén un registro de todas las operaciones (incluyendo simulaciones fallidas) para análisis posterior.
-
----
-
-## Recursos y Dependencias Clave
-
-- `@solana/web3.js` (v1.x) - Conexión RPC y utilidades.
-- `@coral-xyz/anchor` - Framework para el contrato on-chain.
-- `jito-ts` - SDK para construir y enviar bundles a Jito.
-- `@jup-ag/api` - SDK de Jupiter para precios y rutas de swap.
-- `dotenv` - Carga de variables de entorno.
-- `decimal.js` - Manejo preciso de decimales.
-- `pino` - Logging estructurado.
-
----
-
-## Consideraciones Especiales
-
-- **Latencia extrema**: El código debe correr en una instancia EC2 cercana a los RPCs (us-east-1) para minimizar el tiempo de viaje.
-- **Fallbacks**: Al menos 3 RPCs configurados; si uno falla, cambiar automáticamente al siguiente.
-- **Jito Bundles**: Siempre usar `Jito` en lugar de transacciones normales para evitar ser víctima de frontrunning.
-- **No hacer polling excesivo**: Usar WebSocket para suscripciones de cuentas si es posible (ej. cambios de saldo).
-
----
-
-## Checklist antes de cada despliegue
-
-- [ ] Todas las variables de entorno están definidas en `.env.example`.
-- [ ] El contrato Anchor ha sido desplegado en el cluster correspondiente (mainnet/testnet).
-- [ ] La cuenta del bot tiene suficiente SOL para comisiones (al menos 0.05 SOL).
-- [ ] Los RPCs están configurados y responden con latencia < 100ms.
-- [ ] Las pruebas unitarias y de integración pasan exitosamente.
-- [ ] El logging está configurado para producción (nivel `info` o `warn`).
-
----
-
-## Notas Finales
-
-Este archivo es tu **constitución de desarrollo**. Consúltalo siempre que tengas dudas sobre decisiones arquitectónicas, tecnologías permitidas o patrones a seguir. Cualquier cambio significativo debe ser discutido y documentado.
-
-**¡Recuerda: la latencia es el enemigo, la atomicidad es la aliada y Jito es el escudo!**
+- **Rutas Jupiter:** mínimo 2 hops, ideal 3 (A→B→A). Simular slippage con PriceImpactEstimator antes de firmar.
+- **Atomicidad:** todo trade multi-hop va en un bundle Jito o revert on-chain; jamás dos transacciones separadas compra/venta en live.
+- **Latencia objetivo:** fetch→decisión < 400 ms; decisión→bundle enviado < 800 ms.
+- **Modos de red:** devnet para pruebas funcionales; mainnet-beta SOLO en `paper` hasta validar hit-rate > umbral definido en spec.
+- **Realismo:** el arbitraje MEV en mainnet es altamente competitivo; el éxito de la v2 se mide por disciplina de ingeniería (métricas honestas, kill-switch, paper-first), no por promesas de ganancia.

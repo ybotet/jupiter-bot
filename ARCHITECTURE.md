@@ -1,281 +1,173 @@
-# ARCHITECTURE.md - Solana MEV Arbitrage Bot Infrastructure
+# ARCHITECTURE.md — Solana MEV Arbitrage Bot · v2.0
 
-## 🏛️ Visión General de Arquitectura
+> **Versión 2.0** (diciembre 2026). Actualiza la arquitectura de la v1 a la realidad del código y a las decisiones firmes de la v2 (ver AGENT.md): **SQLite** (no Elasticsearch/AWS), **sin wallet conectada** (firma server-side con clave del bot), **paper mode obligatorio**, **kill-switch transversal**.
+> Los módulos v1 descritos en "Componentes" ya están implementados en `src/` y se conservan; la v2 añade las capas de datos, API de escritura y UI de operación.
 
-Este documento describe la infraestructura técnica del bot de arbitraje MEV para Solana, detallando la comunicación entre componentes, estrategias de baja latencia y la separación de responsabilidades entre el motor off-chain (Node.js/TypeScript) y el programa on-chain (Rust/Anchor).
+## 🏛️ Visión General
 
----
+Arquitectura monoproceso on-premise/VPS: un único proceso Node.js/TypeScript orquesta monitor → estrategia → ejecución → persistencia, expone una API REST + WebSocket que consume el dashboard React. El programa Anchor (Rust) garantiza atomicidad on-chain. Sin dependencias cloud obligatorias.
 
-## 📡 Diagrama de Arquitectura de Alto Nivel
+Principios:
+1. **Un solo writer**: SQLite accedido únicamente desde el proceso del bot (better-sqlite3 síncrono). La API lee; la escritura pasa por el orquestador/repositorio.
+2. **Toda ejecución pasa por `StrategyOrchestrator`**: ni la API ni la UI construyen transacciones por su cuenta.
+3. **Paper por defecto**: el flag de modo (`paper|live`) se evalúa en el último punto antes de firmar/enviar.
+4. **Kill-switch como cortocircuito global**: un estado compartido que aborta reintentos y nuevas señales en < 2 s.
+
+## 📡 Diagrama de Alto Nivel (v2)
 
 ```mermaid
 flowchart TB
-    subgraph "User Interface Layer"
-        UI[Dashboard Web<br/>React + Chart.js]
+    subgraph "UI Layer (React + Chart.js)"
+        UI[Dashboard<br/>KPIs + Historial]
+        MAN[Panel Señales / Trading Manual]
+        KS[Botón Kill-Switch]
     end
 
-    subgraph "Off-Chain Engine (Node.js/TypeScript)"
-        direction TB
-        MON[Monitor Module<br/>Price Fetcher]
-        DET[Detector Module<br/>Opportunity Calculator]
-        ORC[Orchestrator Module<br/>Bundle Builder]
-        LOG[Logger Module<br/>Pino + Elasticsearch]
-        SEC[Secrets Manager<br/>AWS Secrets Manager]
+    subgraph "API Layer (Express + WS)"
+        REST[REST: status, prices, trades,<br/>stats, pnl, config]
+        WRT[Escritura (X-BOT-TOKEN):<br/>/trade/manual, /signals/:id/approve,<br/>/mode, /kill]
+        WSFEED[WebSocket feed<br/>señales/trades en vivo]
     end
 
-    subgraph "External Services"
-        JUP[Jupiter SDK<br/>Price Quotes & Routes]
-        RPC1[Primary RPC<br/>Helius]
-        RPC2[Secondary RPC<br/>Triton]
-        RPC3[Fallback RPC<br/>QuickNode]
-        JITO[Jito Relay<br/>Bundle Endpoint]
-        WS[WebSocket<br/>Mempool Monitoring]
+    subgraph "Off-Chain Engine (Node.js/TS)"
+        MON[monitor/<br/>PriceFetcher, PriceCache, MempoolWatcher]
+        STR[strategy/<br/>ArbitrageCalculator, ProfitEstimator,<br/>StrategyOrchestrator]
+        EXE[execution/<br/>BundleBuilder, JitoExecutor, RetryHandler]
+        NET[network/rpcManager failover]
+        DB[(db/ SQLite<br/>trades, opportunities,<br/>price_snapshots, settings)]
+        UTIL[utils/ logger pino,<br/>alertManager, secrets]
     end
 
-    subgraph "On-Chain Layer (Rust/Anchor)"
-        CONTRACT[Arbitrage Executor<br/>Program ID: xxx]
-        RAY[Raydium Pool]
-        ORCA[Orca Pool]
-        MET[Meteora Pool]
+    subgraph "External"
+        JUP[Jupiter Quote API]
+        RPCS[RPC Helius/Triton/QuickNode]
+        JITO[Jito Relay]
     end
 
-    UI -->|REST API| ORC
-    MON -->|HTTP| JUP
-    MON -->|WebSocket| WS
-    MON -->|RPC| RPC1
-    MON --> RPC2
-    MON --> RPC3
-    DET -->|Read| MON
-    ORC -->|Fetches routes| JUP
-    ORC -->|Sends Bundle| JITO
-    ORC -->|Signs & Submits| CONTRACT
-    ORC -->|Logs| LOG
-    ORC -->|Retrieves keys| SEC
-    CONTRACT -->|Swap| RAY
-    CONTRACT -->|Swap| ORCA
-    CONTRACT -->|Swap| MET
-    JITO -->|Confirms| CONTRACT
-    JITO -->|Returns status| ORC
+    subgraph "On-Chain (Anchor)"
+        PROG[arbitrage_executor<br/>validación rentabilidad atómica]
+    end
+
+    UI --> REST
+    MAN --> WRT
+    KS --> WRT
+    REST --> DB
+    WRT --> STR
+    STR --> MON
+    STR --> EXE
+    EXE --> JITO
+    EXE --> NET --> RPCS
+    MON --> JUP
+    MON --> NET
+    STR --> DB
+    EXE --> DB
+    PROG -.->|deploy devnet| JITO
+    UTIL -. todo el sistema .- STR
 ```
 
----
+## 🧩 Componentes (estado v1 → trabajo v2)
 
-## 🔄 Flujo de Transacción (Secuencia Detallada)
+| Módulo | Ruta | Estado v1 | Trabajo v2 |
+| --- | --- | --- | --- |
+| PriceFetcher / PriceCache | `src/monitor/` | ✅ Funcional | Agregar writer de `price_snapshots` (agregado 1 min) |
+| MempoolWatcher | `src/monitor/` | ⚠️ TODO sin resolver | Filtrar por programas DEX o desactivar tras flag |
+| ArbitrageCalculator / ProfitEstimator | `src/strategy/` | ✅ Funcional | Integrar preview para trade manual |
+| StrategyOrchestrator | `src/strategy/` | ✅ Parcial | Punto único de despacho: modo paper/live, guardrails, kill-switch, cola de señales manuales |
+| BundleBuilder / JitoExecutor / RetryHandler | `src/execution/` | ✅ Funcional | Respetar kill-switch entre reintentos; registrar cada intento en `trades` |
+| rpcManager | `src/network/` | ✅ Funcional | Sin cambios |
+| logger / alertManager / secrets | `src/utils/` | ✅ Funcional | secrets: eliminar fallback a `scripts/phantom-keypair.json` |
+| **db/** | `src/db/` | ❌ Inexistente | **Nuevo**: better-sqlite3, migraciones, repositorios tipados |
+| **API** | `src/api/` | ⚠️ Solo 3 GET | **Ampliar**: endpoints de stats/historial + escritura autenticada + WS |
+| **index.ts** | `src/` | ❌ Stub 3 líneas | **Nuevo main**: bootstrap ordenado (config→DB→red→monitor→orquestador→API→WS) |
+| Dashboard | `dashboard/` | ⚠️ Datos en memoria del navegador | Consumir SQLite vía API; añadir panel de señales, botón kill, filtros de historial |
+| Programa Anchor | `programs/` | ✅ Devnet | Reusar; tests de integración F5 |
+
+## 🔄 Flujo de Ejecución v2 (automático y manual)
 
 ```mermaid
 sequenceDiagram
-    participant MON as Monitor Module
-    participant DET as Detector Module
-    participant JUP as Jupiter SDK
-    participant ORC as Orchestrator
-    participant JITO as Jito Relay
-    participant RPC as RPC Node (Helius)
-    participant CON as Contract (Anchor)
-    participant POOL as DEX Pools
+    participant M as Monitor
+    participant O as Orchestrator
+    participant D as SQLite
+    participant U as Usuario (Dashboard)
+    participant J as Jito/RPC
 
-    loop Cada 100-200ms
-        MON->>JUP: Solicitar precios (SOL/USDC, SOL/USDT)
-        JUP-->>MON: Precios actuales + rutas
-        MON->>DET: Enviar datos de precios
-        DET->>DET: Calcular spread y beneficio neto
-        alt Beneficio > Umbral (ej. 0.3%)
-            DET->>ORC: Oportunidad detectada
-            ORC->>JUP: Obtener ruta de arbitraje óptima
-            JUP-->>ORC: Ruta (swap A -> B -> C)
-            ORC->>ORC: Construir instrucciones (compra + venta)
-            ORC->>RPC: Simular transacción
-            RPC-->>ORC: Estado de simulación
-            alt Simulación exitosa
-                ORC->>ORC: Firmar bundle con claves (sin exponer)
-                ORC->>JITO: Enviar Jito Bundle (priorización)
-                JITO->>CON: Ejecutar instrucciones
-                CON->>POOL: Swap Compra (token A -> B)
-                CON->>POOL: Swap Venta (token B -> A)
-                CON->>CON: Validar saldo final > inicial + fees
-                CON-->>JITO: Éxito / Fracaso
-                JITO-->>ORC: Confirmación
-                ORC->>ORC: Registrar resultado (log + dashboard)
-            else Simulación falla
-                ORC->>ORC: Descartar oportunidad
-                ORC->>LOG: Registrar evento (sin pérdida)
-            end
-        else Beneficio <= Umbral
-            DET->>DET: Esperar siguiente ciclo
-        end
+    M->>O: señal (spread > umbral)
+    O->>D: INSERT opportunity
+    O->>J: simulateTransaction
+    alt modo = paper
+        O->>D: INSERT trade status=simulated (slippage conservador)
+        O-->>U: WS: señal + fill simulado
+    else modo = live Y auto ON
+        O->>J: send bundle
+    else modo = live Y auto OFF (manual)
+        O-->>U: WS: señal pendiente (expira en 15s)
+        U->>O: POST /signals/:id/approve (X-BOT-TOKEN)
+        O->>J: send bundle
     end
+    J-->>O: confirmación / fallo
+    O->>D: UPDATE trade (pnl, latency, tx)
+    O-->>U: WS: resultado
 ```
 
----
+Reglas del flujo:
+- Kill-switch activo ⇒ cualquier rama termina en `rejected/aborted` registrado.
+- Trade manual usa el MISMO pipeline que el automático (solo cambia quién dispara).
+- Toda decisión (incluso "no ejecutar") queda persistida con `reason_not_executed`.
 
-## 🧩 Componentes Detallados
+## 🗄️ Modelo de Datos (SQLite)
 
-### 1. Off-Chain Engine (Node.js/TypeScript)
-
-| Módulo              | Tecnología                          | Responsabilidad                                                             |
-| ------------------- | ----------------------------------- | --------------------------------------------------------------------------- |
-| **Monitor**         | `@solana/web3.js`, `@jup-ag/api`    | Consulta precios de Jupiter (REST + WebSocket) y mantiene caché de precios. |
-| **Detector**        | TypeScript (cálculo con Decimal.js) | Calcula spreads y beneficio neto (incluyendo fees y slippage).              |
-| **Orchestrator**    | `jito-ts`, `@coral-xyz/anchor`      | Construye y firma Jito Bundles; gestiona reintentos y fallbacks.            |
-| **Logger**          | `pino`, `winston`                   | Registra eventos estructurados (JSON) para auditoría y debugging.           |
-| **Secrets Manager** | `dotenv` + AWS SDK                  | Gestiona claves privadas y variables de entorno de forma segura.            |
-
-### 2. On-Chain Layer (Rust/Anchor)
-
-| Componente             | Función                                                                      |
-| ---------------------- | ---------------------------------------------------------------------------- |
-| **Arbitrage Executor** | Programa principal que ejecuta swaps atómicos (compra/venta).                |
-| **Validation Logic**   | Verifica saldo inicial vs. final; revierte si beneficio < 0.                 |
-| **Pool Integrations**  | Interactúa con Raydium, Orca y Meteora via CPIs (Cross-Program Invocations). |
-
-### 3. Infraestructura de Red
-
-| Servicio           | Proveedor              | Propósito                                            |
-| ------------------ | ---------------------- | ---------------------------------------------------- |
-| **RPC Primario**   | Helius (con WebSocket) | Baja latencia (< 50ms) y soporte para transacciones. |
-| **RPC Secundario** | Triton (Triton One)    | Fallback con alta disponibilidad.                    |
-| **RPC Terciario**  | QuickNode              | Último recurso para evitar downtime.                 |
-| **Jito Relay**     | Jito Network           | Envío de bundles privados (evita frontrunning).      |
-
----
-
-## ⚡ Estrategia de Baja Latencia
-
-| Técnica                     | Implementación                                                               |
-| --------------------------- | ---------------------------------------------------------------------------- |
-| **Caching de Precios**      | Cache en memoria con TTL de 200ms (evita llamadas innecesarias a Jupiter).   |
-| **Conexiones Persistentes** | WebSocket para suscripción a cambios de cuentas (mempool).                   |
-| **Geolocalización**         | EC2 en `us-east-1` (cerca de los RPCs de Solana).                            |
-| **Compresión de Datos**     | Serialización binaria (Borsh) para instrucciones.                            |
-| **Reintentos Asincrónicos** | Envío paralelo a múltiples Jito Relays para mayor probabilidad de inclusión. |
-| **Compute Budget**          | Ajuste dinámico de `computeUnitPrice` según congestión.                      |
-
----
-
-## 🛡️ Seguridad y Gestión de Claves
-
-```mermaid
-flowchart LR
-    ENV[.env File] -->|Loaded| SEC[Secrets Manager]
-    SEC -->|Decrypts| KEYS[Private Keys]
-    KEYS -->|Signs| ORC[Orchestrator]
-    KEYS -->|Never logged| LOG[Logger]
-    
-    subgraph "Production"
-        AWS[AWS Secrets Manager] -->|Retrieved at startup| ENV
-    end
-    
-    subgraph "Development"
-        LOCAL[Local .env] -->|Only for testing| ENV
-    end
+```sql
+CREATE TABLE trades (
+  id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, mode TEXT CHECK(mode IN ('paper','live')),
+  manual INTEGER DEFAULT 0, status TEXT CHECK(status IN ('success','failed','simulated','rejected','aborted')),
+  input_mint TEXT, output_mint TEXT, amount_in REAL, amount_out REAL,
+  fees REAL, tip REAL, pnl REAL, tx_signature TEXT, latency_ms INTEGER, route_json TEXT
+);
+CREATE TABLE opportunities (
+  id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, spread_pct REAL, est_profit REAL,
+  executed INTEGER, reason_not_executed TEXT
+);
+CREATE TABLE price_snapshots (ts INTEGER, pair TEXT, price REAL, PRIMARY KEY(ts,pair));
+CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT);       -- mode, thresholds, limits, virtual_balance
+CREATE TABLE signals (                                          -- cola manual
+  id INTEGER PRIMARY KEY, opportunity_id INTEGER, created_ts INTEGER, expires_ts INTEGER,
+  state TEXT CHECK(state IN ('pending','approved','rejected','expired'))
+);
+CREATE INDEX idx_trades_ts ON trades(ts); CREATE INDEX idx_trades_mode ON trades(mode,status);
 ```
 
-- **Claves privadas:** Nunca en código; se cargan desde variables de entorno (`.env`) o AWS Secrets Manager en producción.
-- **Rotación de claves:** Se genera nueva clave por sesión (opcional) para minimizar exposición.
-- **Permisos:** Cuenta del bot con balance mínimo para fees (0.05 SOL) y tokens para operaciones.
+Migraciones: `src/db/migrations/00N_name.sql`, aplicadas idempotentemente al arrancar; versión en `PRAGMA user_version`.
 
----
+## 🛡️ Seguridad y Gestión de Claves (v2)
 
-## 📊 Monitoreo y Observabilidad
+- **Única fuente de secretos**: `.env` (no versionado) cargado por `src/utils/secrets.ts`. Vars: `BOT_PRIVATE_KEY` (base58), `API_TOKEN`, `RPC_*`, `JITO_*`, `TELEGRAM_BOT_TOKEN`.
+- **F0 bloqueante**: `scripts/phantom-keypair.json` eliminado del repo y del árbol; clave rotada on-chain (los fondos viejos se consideran comprometidos).
+- API escucha en `127.0.0.1` por defecto; escrituras exigen `X-BOT-TOKEN`; rate-limit simple en endpoints de trading.
+- Logs: redacción automática de claves (máscara en pino); prohibido loggear seed/key completa.
+- Live gating: `settings.mode='live'` solo aceptado si paper_trades ≥ N y kill-switch armado; cambio de modo se registra y alerta.
 
-```mermaid
-flowchart TB
-    subgraph "Logging Pipeline"
-        APP[Bot Application] -->|Logs JSON| PINO[Pino Logger]
-        PINO -->|Stream| ELASTIC[Elasticsearch]
-        ELASTIC -->|Visualize| KIBANA[Kibana Dashboard]
-    end
-    
-    subgraph "Metrics"
-        APP -->|Prometheus metrics| PROM[Prometheus]
-        PROM -->|Grafana| GRAF[Grafana]
-    end
-    
-    subgraph "Alerts"
-        APP -->|Webhook| TELE[Telegram Bot]
-        APP -->|Email| SMTP[SMTP Service]
-    end
-```
+## 📊 Observabilidad
 
-- **Logs:** Estructurados con `pino` y enviados a Elasticsearch para análisis histórico.
-- **Métricas:** Latencia de detección, éxito/fallo de bundles, ganancias acumuladas.
-- **Alertas:** Notificaciones en tiempo real (Telegram/Slack) para:
-  - Oportunidad perdida por latencia (> 500ms).
-  - Transacción fallida por error de RPC.
-  - Beneficio negativo (potencial pérdida).
+- Pino JSON → `logs/bot-YYYYMMDD.log` + alertas Telegram/Slack (exito, fallo, oportunidad perdida, kill activado).
+- Métricas servidas por API desde SQLite: P&L diario/acumulado, win-rate, hit-rate, latencia p50/p95, fees/tips pagados, uptime del loop.
+- Health endpoint `GET /api/health`: edad del último tick de precios, estado RPCs, modo actual, kill-state.
 
----
+## 🖥️ Despliegue (simplificado vs v1)
 
-## 🖥️ Infraestructura Cloud (AWS)
+| Entorno | Cómo | Red |
+| --- | --- | --- |
+| Dev local | `npm run dev` (ts-node) + `npm run dev` en dashboard | devnet, paper |
+| VPS estable | `node dist/index.js` + systemd unit + nginx opcional | mainnet-beta, paper → live |
+| ~~AWS/Elasticsearch~~ | **Descartado en v2** (decisión: SQLite/local) | — |
 
-| Servicio                | Propósito                    | Configuración                              |
-| ----------------------- | ---------------------------- | ------------------------------------------ |
-| **EC2 (t3.medium)**     | Host del bot Node.js         | `us-east-1`, SSD NVMe, Ubuntu 22.04.       |
-| **ElastiCache (Redis)** | Cache de precios (opcional)  | TTL de 5s para reducir llamadas a Jupiter. |
-| **Secrets Manager**     | Almacenamiento de claves     | Rotación automática cada 30 días.          |
-| **CloudWatch**          | Monitoreo de logs y métricas | Alarmas para CPU > 80% o errores críticos. |
-| **S3**                  | Backup de logs históricos    | Retención de 30 días.                      |
+## 🧪 Testing
 
----
-
-## 🔄 Estrategia de Reintentos y Fallback
-
-| Escenario                     | Acción                                                                 |
-| ----------------------------- | ---------------------------------------------------------------------- |
-| **RPC Primario Falló**        | Cambiar al RPC Secundario (Triton) en < 100ms.                         |
-| **Jito Bundle Rechazado**     | Reintentar con `computeUnitPrice` + 10% hasta 5 veces.                 |
-| **Simulación Falló**          | Descartar oportunidad y registrar causa (ej. falta de liquidez).       |
-| **Transacción no Confirmada** | Esperar 3 bloques; si no se confirma, reenviar con mayor priorización. |
-| **Error en Contrato**         | Congelar el bot y notificar al administrador (pérdida potencial).      |
-
----
-
-## 🧪 Entornos de Despliegue
-
-| Entorno        | Propósito                 | Cluster | RPCs                        |
-| -------------- | ------------------------- | ------- | --------------------------- |
-| **Desarrollo** | Pruebas unitarias         | Devnet  | Helius Devnet               |
-| **Staging**    | Simulaciones de arbitraje | Testnet | Helius Testnet + Triton     |
-| **Producción** | Operaciones reales        | Mainnet | Helius + Triton + QuickNode |
-
----
-
-## 📦 Dependencias Críticas
-
-| Componente          | Versión | Propósito                      |
-| ------------------- | ------- | ------------------------------ |
-| `@solana/web3.js`   | 1.87.x  | Conexión RPC y transacciones.  |
-| `@coral-xyz/anchor` | 0.29.x  | Framework del contrato.        |
-| `jito-ts`           | Última  | SDK para Jito Bundles.         |
-| `@jup-ag/api`       | 6.x     | Precios y rutas de Jupiter.    |
-| `pino`              | 8.x     | Logging estructurado.          |
-| `decimal.js`        | 10.x    | Cálculos financieros precisos. |
-
----
-
-## 🚀 Plan de Escalabilidad
-
-- **Horizontal:** Múltiples instancias EC2 con balanceo de carga (NLB) para monitorear diferentes pares.
-- **Vertical:** Aumentar recursos (CPU/RAM) si la latencia supera los 200ms.
-- **Mempool:** Implementar suscripción a WebSocket de Helius para detección más rápida.
-- **Base de Datos:** Migrar de logs locales a TimescaleDB para análisis de series temporales.
-
----
-
-## 🛠️ Herramientas de Desarrollo y CI/CD
-
-| Herramienta           | Uso                                         |
-| --------------------- | ------------------------------------------- |
-| **GitHub Actions**    | CI/CD: tests, build, despliegue a EC2.      |
-| **Jest**              | Pruebas unitarias (off-chain).              |
-| **Anchor Test**       | Pruebas de integración (on-chain).          |
-| **ESLint + Prettier** | Estilo y calidad de código.                 |
-| **Docker**            | Contenerización para entornos consistentes. |
-
----
+- Unit offline con fixtures: strategy (cálculos), db (repositorios sobre `:memory:`), api (supertest).
+- Integración devnet (marcados `@net`, excluidos del default): rpcManager, jitoExecutor contra relay devnet.
+- `npm test` debe pasar sin red; evidencia requerida para cerrar tareas (AGENT.md).
 
 ## 📝 Notas Finales
 
-- Esta arquitectura prioriza **baja latencia y separación de responsabilidades**.
-- Todo el código crítico (cálculo de beneficio, firma de bundles) debe ser probado en simulación antes de producción.
-- Documentar cualquier cambio en `CHANGELOG.md` y actualizar este diagrama si se modifica el flujo.
-```
+- Este documento se actualiza in-place cuando cambie un contrato entre módulos; los diagramas deben reflejar siempre el código real, no el aspiracional.
+- Cambios propuestos por agentes que contradigan AGENT.md/spec.md requieren aprobación explícita del dueño del proyecto.
